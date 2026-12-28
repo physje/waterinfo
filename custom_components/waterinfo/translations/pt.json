@@ -1,12 +1,26 @@
 {
     "config": {
+        "abort": {
+            "reconfigure_successful": "Sensores reconfigurados com sucesso"
+        },
+        "error": {
+            "invalidData": "Localização inválida"
+        },
         "step": {
             "user": {
                 "data": {
-                    "loc_code": "Código para a localização",
+                    "loc_code": "Selecione a localização",
                     "meas": "Código para a medição"
                 },
-                "description": "Introduza os códigos de localização e medição. Veja [GitHub](https://github.com/physje/waterinfo/tree/master/docs) para obter os códigos"
+                "description": "Veja o [GitHub](https://github.com/physje/waterinfo/tree/master/docs) para obter informações sobre as localizações",
+                "title": "Configurar sensores WaterInfo"
+            },
+            "reconfigure": {
+                "data": {
+                    "loc_code": "Selecione a localização"
+                },
+                "description": "Veja o [GitHub](https://github.com/physje/waterinfo/tree/master/docs) para obter informações sobre as localizações",
+                "title": "Reconfigurar sensores WaterInfo"
             }
         }
     }
