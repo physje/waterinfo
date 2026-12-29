@@ -4,6 +4,7 @@ from datetime import datetime as dt, timedelta, timezone
 import logging
 
 import ddlpy
+from ddlpy.ddlpy import NoDataError as DdlpyNoDataError
 import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks, savgol_filter
@@ -193,6 +194,7 @@ class WaterInfoMetingSensor(SensorEntity):
         self._expec_time = 0
         self._forecast = []
         self._attrs = {}
+        self._failed_updates = 0
 
     @property
     def extra_state_attributes(self) -> None:
@@ -222,7 +224,7 @@ class WaterInfoMetingSensor(SensorEntity):
         return self._attrs
 
     async def async_update(self) -> None:
-        """Get the time and updates the states."""
+        """Fetch new data from Waterinfo and update the state."""
 
         selected = {
             "Compartiment.Code": self._comp_code,
@@ -239,251 +241,275 @@ class WaterInfoMetingSensor(SensorEntity):
         location = pd.Series(selected)
 
         if self._sensor_unique.startswith(TIDE_SENSOR_CALCULATED):
-            if (self._groepering is not None) and (self._groepering != ""):
+            if self._groepering:
                 location["Groepering.Code"] = self._groepering
-
-            if (self._procestype is not None) and (self._procestype != ""):
-                location["ProcesType"] = self._procestype
-
-            await self.hass.async_add_executor_job(
+            job = (
                 collectCalculatedTideObservation,
                 location,
                 self._sensor_unique.endswith("_LW"),
             )
         elif self._sensor_unique.startswith(TIDE_SENSOR_FORECAST):
-            if (self._procestype is not None) and (self._procestype != ""):
-                location["ProcesType"] = self._procestype
-
-            await self.hass.async_add_executor_job(
+            job = (
                 collectForecastTideObservation,
                 location,
                 self._sensor_unique.endswith("_LW"),
             )
         elif self._procestype != "meting":
-            await self.hass.async_add_executor_job(collectExpectation, location)
+            job = (collectExpectation, location)
         else:
-            await self.hass.async_add_executor_job(collectObservation, location)
+            job = (collectObservation, location)
 
-        if "observation" in location and isinstance(location["observation"], float):
-            self._attr_native_value = location["observation"]
-            self._last_check = dt.now(timezone.utc)
+        try:
+            result = await self.hass.async_add_executor_job(*job)
+        except (WaterinfoNoDataError, DdlpyNoDataError, OSError) as err:
+            # Expected situations: Waterinfo has no (usable) data right now, or
+            # the webservice is unreachable / returned an HTTP error.
+            # (requests' exceptions and ddlpy's IOError are OSError subclasses.)
+            self._handle_update_failure(err, unexpected=False)
+            return
+        except Exception as err:  # noqa: BLE001 - never let one sensor crash the update loop
+            self._handle_update_failure(err, unexpected=True)
+            return
 
-            if self._procestype == "meting":
-                self._last_data = location["tijdstip"]
-            else:
-                self._expec_time = location["tijdstip"]
+        self._handle_update_success()
+        self._last_check = dt.now(timezone.utc)
 
+        if "forecast" in result:
+            self._attr_native_value = result["last_value"]
+            self._forecast = result["forecast"]
+            return
+
+        self._attr_native_value = result["observation"]
+        if self._procestype == "meting":
+            self._last_data = result["tijdstip"]
+        else:
+            self._expec_time = result["tijdstip"]
+
+        _LOGGER.debug(
+            "%s: observation %s at %s",
+            self._describe(),
+            result["observation"],
+            result["tijdstip"],
+        )
+
+    def _describe(self) -> str:
+        """Return a human readable description of this sensor for log messages."""
+        return f"{self._name} - {self._attr_name}"
+
+    def _handle_update_failure(self, err: Exception, unexpected: bool) -> None:
+        """Log a failed update once per outage instead of on every poll.
+
+        The sensor keeps its last known value; the Last_Check attribute shows
+        when data was last retrieved successfully.
+        """
+        self._failed_updates += 1
+
+        if self._failed_updates > 1:
             _LOGGER.debug(
-                "Observation %s at %s",
-                location["observation"],
-                location["tijdstip"],
+                "%s: still no data (%d attempts): %s",
+                self._describe(),
+                self._failed_updates,
+                err,
             )
-        elif "forecast" in location and isinstance(location["forecast"], list):
-            self._attr_native_value = location["last_value"]
-            self._forecast = location["forecast"]
-            self._last_check = dt.now(timezone.utc)
+            return
+
+        if unexpected:
+            # Something we did not anticipate: log the traceback so it can be
+            # reported, but only once per outage.
+            _LOGGER.error(
+                "%s: unexpected error while processing Waterinfo data. "
+                "Keeping the last known value and retrying every %s",
+                self._describe(),
+                SCAN_INTERVAL,
+                exc_info=err,
+            )
+        else:
+            _LOGGER.warning(
+                "%s: no data from Waterinfo (%s). "
+                "Keeping the last known value and retrying every %s",
+                self._describe(),
+                err,
+                SCAN_INTERVAL,
+            )
+
+    def _handle_update_success(self) -> None:
+        """Log recovery after one or more failed updates."""
+        if self._failed_updates:
+            _LOGGER.info(
+                "%s: data from Waterinfo is available again (after %d failed attempts)",
+                self._describe(),
+                self._failed_updates,
+            )
+        self._failed_updates = 0
 
 
-def _latest_numeric_observation(observations):
-    """Return the newest numeric value and timestamp from a ddlpy response."""
-    if observations.empty:
-        return None
+class WaterinfoNoDataError(Exception):
+    """Waterinfo returned no usable data; an expected, usually temporary situation."""
 
-    values = pd.to_numeric(observations["Meetwaarde.Waarde_Numeriek"], errors="coerce")
+
+def _numeric_values(observations: pd.DataFrame) -> pd.Series:
+    """Return the numeric values of a ddlpy response as a clean time series.
+
+    The result is indexed by UTC timestamps, sorted in time and contains no
+    missing values. Raises WaterinfoNoDataError when nothing usable is left.
+    """
+    if observations is None or observations.empty:
+        raise WaterinfoNoDataError("empty response")
+
+    column = "Meetwaarde.Waarde_Numeriek"
+    if column not in observations.columns:
+        raise WaterinfoNoDataError(f"response has no '{column}' column")
+
+    values = pd.to_numeric(observations[column], errors="coerce")
     if "Tijdstip" in observations.columns:
         timestamps = pd.to_datetime(observations["Tijdstip"], utc=True, errors="coerce")
     else:
         timestamps = pd.to_datetime(observations.index, utc=True, errors="coerce")
 
-    records = pd.DataFrame(
-        {
-            "Tijdstip": timestamps.to_numpy(),
-            "Waarde": values.to_numpy(),
-        }
-    ).dropna()
-    if records.empty:
-        return None
+    series = pd.Series(values.to_numpy(), index=pd.DatetimeIndex(timestamps))
+    series = series[series.notna() & series.index.notna()].sort_index()
 
-    latest = records.sort_values("Tijdstip").iloc[-1]
-    return float(latest["Waarde"]), pd.Timestamp(latest["Tijdstip"])
+    if series.empty:
+        raise WaterinfoNoDataError("response contains no numeric values")
+
+    return series
 
 
-def collectObservation(data) -> dict:
+def collectObservation(data: pd.Series) -> dict:
     """Collect the newest recent measurement for a location/measurement."""
+    latest = None
     try:
-        latest = None
+        values = _numeric_values(ddlpy.measurements_latest(data))
+        latest = (values.iloc[-1], values.index[-1])
+    except Exception as err:  # noqa: BLE001 - fall back to the bounded request below
+        _LOGGER.debug("Unable to retrieve latest observations: %s", err)
+
+    now = dt.now(timezone.utc)
+    freshness_cutoff = pd.Timestamp(now - timedelta(days=DEFAULT_TIMEDELTA))
+
+    # OphalenLaatsteWaarnemingen can omit the active series and return only
+    # historical series. Fall back to a bounded observations request when
+    # its newest result is missing or older than the integration's active
+    # measurement window.
+    if latest is None or latest[1] < freshness_cutoff:
+        recent = ddlpy.measurements(
+            data,
+            start_date=now - timedelta(days=DEFAULT_TIMEDELTA),
+            end_date=now,
+        )
         try:
-            latest = _latest_numeric_observation(ddlpy.measurements_latest(data))
-        except Exception as err:
-            _LOGGER.debug("Unable to retrieve latest observations: %s", err)
-
-        now = dt.now(timezone.utc)
-        freshness_cutoff = pd.Timestamp(now - timedelta(days=DEFAULT_TIMEDELTA))
-
-        # OphalenLaatsteWaarnemingen can omit the active series and return only
-        # historical series. Fall back to a bounded observations request when
-        # its newest result is missing or older than the integration's active
-        # measurement window.
-        if latest is None or latest[1] < freshness_cutoff:
-            recent = ddlpy.measurements(
-                data,
-                start_date=now - timedelta(days=DEFAULT_TIMEDELTA),
-                end_date=now,
-            )
-            recent_latest = _latest_numeric_observation(recent)
-            if recent_latest is not None and (
-                latest is None or recent_latest[1] > latest[1]
-            ):
-                latest = recent_latest
-
-        if latest is None:
-            raise ValueError("No numeric observations available")
-
-        data["observation"] = latest[0]
-        data["tijdstip"] = latest[1].to_pydatetime()
-    except Exception as err:
-        data["observation"] = None
-        data["tijdstip"] = None
-
-        _LOGGER.debug(
-            "No observations for %s at %s: %s",
-            data["Grootheid.Code"],
-            data["Naam"],
-            err,
-        )
-
-    return data
-
-
-def collectCalculatedTideObservation(data, is_low_tide: bool) -> dict:
-    """Collect last calculated tide measurement for a given location (astronomical via GETETBRKD2)."""
-    try:
-        # According to documentation we need to start from 10 minutes ago until at most 2 days in the future
-        # One day should be enough to get the next low and high tide
-        observations = ddlpy.measurements(
-            data,
-            start_date=dt.now(timezone.utc) - timedelta(minutes=10),
-            end_date=dt.now(timezone.utc) + timedelta(days=1),
-        )
-        observations = ddlpy.simplify_dataframe(observations)
-
-        first_two = observations.head(2)
-        if is_low_tide:
-            idx = int(first_two["Meetwaarde.Waarde_Numeriek"].argmin())
+            values = _numeric_values(recent)
+        except WaterinfoNoDataError:
+            if latest is None:
+                raise WaterinfoNoDataError(
+                    f"no measurements in the last {DEFAULT_TIMEDELTA} days"
+                ) from None
         else:
-            idx = int(first_two["Meetwaarde.Waarde_Numeriek"].argmax())
+            if latest is None or values.index[-1] > latest[1]:
+                latest = (values.iloc[-1], values.index[-1])
 
-        data["observation"] = observations["Meetwaarde.Waarde_Numeriek"].iloc[idx]
-        data["tijdstip"] = observations.index[idx].to_pydatetime()
-    except Exception:
-        data["observation"] = None
-        data["tijdstip"] = None
-
-        _LOGGER.error(
-            "No calculated data for %s at %s", TIDE_SENSOR_CALCULATED, data["Naam"]
-        )
-
-    return data
+    return {
+        "observation": float(latest[0]),
+        "tijdstip": latest[1].to_pydatetime(),
+    }
 
 
-def collectForecastTideObservation(data, is_low_tide: bool) -> dict:
-    """Collect the next forecasted tides for a given location (calculated on the forecasted datapoints)."""
-    try:
-        # To make sure we can catch an ongoing tide we start 6 hours back and go 1 day forward
-        observations = ddlpy.measurements(
+def collectCalculatedTideObservation(data: pd.Series, is_low_tide: bool) -> dict:
+    """Collect the next calculated (astronomical) high or low tide."""
+    # According to documentation we need to start from 10 minutes ago until at most 2 days in the future
+    # One day should be enough to get the next low and high tide
+    now = dt.now(timezone.utc)
+    values = _numeric_values(
+        ddlpy.measurements(
             data,
-            start_date=dt.now(timezone.utc) - timedelta(hours=6),
-            end_date=dt.now(timezone.utc) + timedelta(days=1),
+            start_date=now - timedelta(minutes=10),
+            end_date=now + timedelta(days=1),
         )
-        observations = ddlpy.simplify_dataframe(observations)
+    )
 
-        if (
-            observations.empty
-            or "Meetwaarde.Waarde_Numeriek" not in observations.columns
-        ):
-            raise ValueError("No observation data available")
+    # The first two extremes are the next high and the next low tide
+    first_two = values.head(2)
+    if len(first_two) < 2:
+        raise WaterinfoNoDataError("fewer than two calculated tide extremes")
 
-        values = observations["Meetwaarde.Waarde_Numeriek"].to_numpy()
+    pos = int(
+        first_two.to_numpy().argmin() if is_low_tide else first_two.to_numpy().argmax()
+    )
 
-        # Savitzky-Golay filter parameters:
-        # window_length: must be odd, ~1-2 hours of data points
-        # polyorder: polynomial order (3 works well for tidal curves)
-        window_length = min(
-            13, len(values) if len(values) % 2 == 1 else len(values) - 1
+    return {
+        "observation": float(first_two.iloc[pos]),
+        "tijdstip": first_two.index[pos].to_pydatetime(),
+    }
+
+
+def collectForecastTideObservation(data: pd.Series, is_low_tide: bool) -> dict:
+    """Collect the next forecasted high or low tide (derived from the forecasted water levels)."""
+    # To make sure we can catch an ongoing tide we start 6 hours back and go 1 day forward
+    now = dt.now(timezone.utc)
+    series = _numeric_values(
+        ddlpy.measurements(
+            data,
+            start_date=now - timedelta(hours=6),
+            end_date=now + timedelta(days=1),
         )
-        if window_length < 5:
-            raise ValueError("Not enough data points for smoothing")
+    )
+    values = series.to_numpy()
 
-        smoothed: np.ndarray = savgol_filter(
-            values, window_length=window_length, polyorder=3
+    # Savitzky-Golay filter parameters:
+    # window_length: must be odd, ~1-2 hours of data points
+    # polyorder: polynomial order (3 works well for tidal curves)
+    window_length = min(13, len(values) if len(values) % 2 == 1 else len(values) - 1)
+    if window_length < 5:
+        raise WaterinfoNoDataError(
+            f"only {len(values)} forecast values, too few to find tides"
         )
 
-        peak_params = {
-            "distance": 24,  # 4 hours minimum between extremes
-            "prominence": 10,  # 10 cm minimum prominence
-            "width": 3,  # peak must span at least 3 points
-        }
+    smoothed: np.ndarray = savgol_filter(
+        values, window_length=window_length, polyorder=3
+    )
 
-        if is_low_tide:
-            # Find troughs by inverting the signal
-            indices, _ = find_peaks(-smoothed, **peak_params)
-        else:
-            indices, _ = find_peaks(smoothed, **peak_params)
+    peak_params = {
+        "distance": 24,  # 4 hours minimum between extremes
+        "prominence": 10,  # 10 cm minimum prominence
+        "width": 3,  # peak must span at least 3 points
+    }
 
-        if len(indices) == 0:
-            raise ValueError("No tide extremes found")
+    # Find troughs by inverting the signal
+    indices, _ = find_peaks(-smoothed if is_low_tide else smoothed, **peak_params)
 
-        # make sure the found peak is at a time larger or equal than the current time (accounting for timezones)
-        current_time = dt.now(timezone.utc)
-        indices = [i for i in indices if observations.index[i] >= current_time]
+    # Only extremes from now on are of interest
+    upcoming = [i for i in indices if series.index[i] >= now]
+    if not upcoming:
+        raise WaterinfoNoDataError(
+            f"no upcoming {'low' if is_low_tide else 'high'} tide in the forecast"
+        )
 
-        idx = int(indices[0])
-        data["observation"] = observations["Meetwaarde.Waarde_Numeriek"].iloc[idx]
-        data["tijdstip"] = observations.index[idx].to_pydatetime()
-
-    except Exception:
-        data["observation"] = None
-        data["tijdstip"] = None
-        _LOGGER.error("No forecast for %s at %s", TIDE_SENSOR_FORECAST, data["Naam"])
-
-    return data
+    idx = int(upcoming[0])
+    return {
+        "observation": float(series.iloc[idx]),
+        "tijdstip": series.index[idx].to_pydatetime(),
+    }
 
 
-def collectExpectation(data) -> dict:
+def collectExpectation(data: pd.Series) -> dict:
     """Collect expected values for given location/measurement."""
+    start_date = dt.now(timezone.utc) - timedelta(hours=1)
+    end_date = start_date + timedelta(days=1)
 
-    try:
-        start_date = dt.today() - timedelta(hours=1)
-        end_date = start_date + timedelta(days=1)
+    series = _numeric_values(
+        ddlpy.measurements(data, start_date=start_date, end_date=end_date)
+    )
 
-        ddlpy_data = ddlpy.measurements(data, start_date=start_date, end_date=end_date)
+    forecast = [
+        {ATTR_TIMES: timestamp, ATTR_VALUES: float(value)}
+        for timestamp, value in series.items()
+    ]
 
-        forecast = []
-        for index, row in ddlpy_data.iterrows():
-            timestamp = pd.to_datetime(index).tz_convert("UTC")
-            waarde = row.get("Meetwaarde.Waarde_Numeriek")
+    _LOGGER.debug(
+        "%s predicted elements for %s at %s",
+        len(forecast),
+        data["Grootheid.Code"],
+        data["Naam"],
+    )
 
-            if waarde is not None:
-                forecast.append({ATTR_TIMES: timestamp, ATTR_VALUES: waarde})
-
-        # df = pd.DataFrame(records)
-        # df.set_index("Tijdstip", inplace=True)
-        # df = df.sort_index(ascending=False)
-
-        data["forecast"] = forecast
-        data["last_value"] = waarde
-
-        _LOGGER.info(
-            "%s predicted elements for %s at %s",
-            len(forecast),
-            data["Grootheid.Code"],
-            data["Naam"],
-        )
-    except:
-        data["forecast"] = None
-
-        _LOGGER.info(
-            "No predicted elements for %s at %s", data["Grootheid.Code"], data["Naam"]
-        )
-
-    return data
+    return {"forecast": forecast, "last_value": forecast[-1][ATTR_VALUES]}
